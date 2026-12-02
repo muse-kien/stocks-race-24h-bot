@@ -93,7 +93,7 @@ await runBars({
     }
     const cashUsd = Number(state.cash) / 1e6;
     const equityUsd = Number(state.equity) / 1e6;
-    const decisions = bot.decide(bars, positions, cashUsd, equityUsd, batch.seq);
+    const decisions = bot.decide(bars, positions, cashUsd, equityUsd, batch.seq, state.warmupBars);
     if (decisions.length === 0) return [];
 
     // 4. Translate decisions into wire orders.

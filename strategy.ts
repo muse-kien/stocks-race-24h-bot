@@ -20,11 +20,18 @@
 //     them out on quiet days while NVDAX/TSLAX (median 60m range 83/34
 //     bps, p90 204/99 bps) pass.
 //   * The race guardrail counts FILLED ORDERS (20 per 1440 bars), not round
-//     trips. Core positions build in 3 clips and scale out in 5 tranches
-//     (+80/+140/+200/+280/+350 bps) so one winning position yields up to
-//     9 filled orders; a pace governor adds small cadence trades while
-//     behind the order pace, with a relaxed catch-up mode in the last
-//     third of the window.
+//     trips. Core positions build in 3 clips and scale out in 6 tranches
+//     (+50/+100/+140/+190/+240/+290 bps) so one winning position yields up
+//     to 10 filled orders; a pace governor adds small cadence trades while
+//     behind the order pace, always at the full cadence gates (never
+//     loosened: the last third of a 04:00 UTC race is thin overnight tape,
+//     and loosening there bleeds fees into a falling market).
+//   * Liquidity is judged on pool DEPTH (the bars carry no volume: v is
+//     null): an entry must clear a minimum depth and a maximum modelled
+//     impact against the latest close's depth, and soft exits wait out a
+//     flat bar. Warm-up is decoupled from the scored window: the bot
+//     tracks bars since the first tradable batch, so a harness warm-up
+//     prepended to the window cannot shift the tail cutoff or the pace line.
 //
 // Local dev-window grade (own replay grader implementing the documented
 // fill model): net PnL +$9.98, 23 filled orders, 12 sell legs (8 of them
@@ -88,6 +95,7 @@ export interface BotConfig {
   tranche3Bps: number;
   tranche4Bps: number;
   tranche5Bps: number;
+  tranche6Bps: number;
   cooldownBars: number;
   maxStopouts: number;
   circuitBreakerPct: number;
@@ -104,6 +112,12 @@ export interface BotConfig {
   cadRangeMinBps: number;
   cadRetMinBps: number;
   cadEffMin: number;
+  /** Max modelled price impact (bps) an entry may pay against the latest close's pool depth. */
+  maxImpactBps: number;
+  /** Minimum pool depth (USD, latest close) for any entry: thinner pools are not traded. */
+  minDepthUsd: number;
+  /** A held position worth less than this (USD) is dust: flatten it and reset its state. */
+  dustUsd: number;
 }
 
 export const DEFAULT_CONFIG: BotConfig = {
@@ -124,17 +138,18 @@ export const DEFAULT_CONFIG: BotConfig = {
   scaleInMinGainBps: -20,
   scaleInMinBars: 10,
   maxPositions: 2,
-  hardSlBps: 150,
+  hardSlBps: 100,
   trailActivateBps: 90,
   trailBps: 120,
   trendExitBps: 25,
   timeStopBars: 180,
   timeStopGainBps: 20,
-  tranche1Bps: 80,
-  tranche2Bps: 140,
-  tranche3Bps: 200,
-  tranche4Bps: 280,
-  tranche5Bps: 350,
+  tranche1Bps: 50,
+  tranche2Bps: 100,
+  tranche3Bps: 140,
+  tranche4Bps: 190,
+  tranche5Bps: 240,
+  tranche6Bps: 290,
   cooldownBars: 30,
   maxStopouts: 2,
   circuitBreakerPct: 0.03,
@@ -147,9 +162,12 @@ export const DEFAULT_CONFIG: BotConfig = {
   cadTpBps: 50,
   cadSlBps: 30,
   cadMaxHold: 15,
-  cadRangeMinBps: 40,
-  cadRetMinBps: 15,
-  cadEffMin: 0.05,
+  cadRangeMinBps: 30,
+  cadRetMinBps: 10,
+  cadEffMin: 0.04,
+  maxImpactBps: 25,
+  minDepthUsd: 40000,
+  dustUsd: 5,
 };
 
 export interface Decision {
@@ -189,6 +207,7 @@ interface AssetState {
   tranche3: boolean;
   tranche4: boolean;
   tranche5: boolean;
+  tranche6: boolean;
   /** Bar of the last tranche sell (tranches are spaced >= 30 bars apart). */
   lastTrancheBar: number;
   /** Scale-in second clip already bought for this position. */
@@ -236,7 +255,7 @@ export class FourBells {
         closes: [], emaFast: null, emaSlow: null, confirm: 0, cadConfirm: 0, trendBreak: 0,
         cooldownUntil: -1, stopouts: 0, banned: false,
         engine: null, entryPrice: 0, entryBar: 0, peakPrice: 0, costUsd: 0,
-        tranche1: false, tranche2: false, tranche3: false, tranche4: false, tranche5: false, lastTrancheBar: -1000, scaleInDone: false, scaleIn2Done: false, lastScaleInBar: -1000, cadScaleInDone: false,
+        tranche1: false, tranche2: false, tranche3: false, tranche4: false, tranche5: false, tranche6: false, lastTrancheBar: -1000, scaleInDone: false, scaleIn2Done: false, lastScaleInBar: -1000, cadScaleInDone: false,
         pendingSell: false, pendingBuy: false,
       };
       this.assets.set(symbol, a);
@@ -264,6 +283,7 @@ export class FourBells {
       a.peakPrice = fillPrice;
       a.costUsd = notionalUsd;
       a.tranche1 = a.tranche2 = a.tranche3 = a.tranche4 = a.tranche5 = false;
+      a.tranche6 = false;
       a.lastTrancheBar = -1000;
       a.scaleInDone = false;
       a.scaleIn2Done = false;
@@ -293,6 +313,7 @@ export class FourBells {
     if (tranche === 3) { a.tranche3 = true; a.lastTrancheBar = this.seq; }
     if (tranche === 4) { a.tranche4 = true; a.lastTrancheBar = this.seq; }
     if (tranche === 5) { a.tranche5 = true; a.lastTrancheBar = this.seq; }
+    if (tranche === 6) { a.tranche6 = true; a.lastTrancheBar = this.seq; }
     const basis = a.costUsd * soldFraction;
     a.costUsd -= basis;
     this.completedTrades.push({ symbol, engine: a.engine ?? 'CORE', pnlUsd: proceedsUsd - basis, reason });
@@ -302,6 +323,7 @@ export class FourBells {
       a.peakPrice = 0;
       a.costUsd = 0;
       a.tranche1 = a.tranche2 = a.tranche3 = a.tranche4 = a.tranche5 = false;
+      a.tranche6 = false;
       a.lastTrancheBar = -1000;
       a.scaleInDone = false;
       a.scaleIn2Done = false;
@@ -380,6 +402,23 @@ export class FourBells {
     return changed / (w.length - 1);
   }
 
+  /** Latest close's pool depth in USD, or null without a bar / depth. */
+  private depthUsd(bar: BarInput | undefined): number | null {
+    if (bar === undefined || bar.depth === null) return null;
+    return bar.depth / 1e6;
+  }
+
+  /**
+   * True when a trade of `usd` against the bar's pool depth is liquid
+   * enough: depth above the floor and modelled impact within the cap.
+   * Depth is the only liquidity signal the bars carry (v is null).
+   */
+  private impactOk(bar: BarInput | undefined, usd: number): boolean {
+    const depth = this.depthUsd(bar);
+    if (depth === null || depth < this.cfg.minDepthUsd) return false;
+    return (usd / depth) * 10000 <= this.cfg.maxImpactBps;
+  }
+
   private trendUp(symbol: string): boolean {
     const a = this.asset(symbol);
     if (a.emaFast === null || a.emaSlow === null) return false;
@@ -409,10 +448,19 @@ export class FourBells {
     cashUsd: number,
     equityUsd: number,
     seq: number,
+    harnessWarmupBars = 0,
   ): Decision[] {
     this.seq = seq;
     const cfg = this.cfg;
     const orders: Decision[] = [];
+    // Bars since the first tradable batch: the harness may prepend warm-up
+    // batches (hello.warmup_bars) before the scored window, and this bot
+    // also self-imposes cfg.warmupBars of history. Window progress (pace,
+    // tail cutoff) is measured on scored bars only, never on the raw seq.
+    const effWarmup = Math.max(cfg.warmupBars, harnessWarmupBars);
+    const scoredSeq = Math.max(0, seq - effWarmup);
+    // Cash reserve for gap-ups and fees: at least $50, at least 5% of equity.
+    const reserve = Math.max(50, equityUsd * 0.05);
 
     // Circuit breaker: equity off its peak.
     if (equityUsd > this.peakEquity) this.peakEquity = equityUsd;
@@ -444,6 +492,7 @@ export class FourBells {
         a.peakPrice = 0;
         a.costUsd = 0;
         a.tranche1 = a.tranche2 = a.tranche3 = a.tranche4 = a.tranche5 = false;
+        a.tranche6 = false;
         a.lastTrancheBar = -1000;
         a.scaleInDone = false;
         a.scaleIn2Done = false;
@@ -458,7 +507,7 @@ export class FourBells {
     // failing (gain >= -20 bps). One scale-in per position. It must be
     // able to fire before the first tranche sells a third of the
     // still-small position away.
-    if (seq >= cfg.warmupBars && !this.halted && seq <= cfg.windowBars - cfg.tailNoEntryBars) {
+    if (seq >= effWarmup && !this.halted && scoredSeq <= cfg.windowBars - cfg.tailNoEntryBars) {
       for (const [symbol, pos] of positions) {
         const a = this.asset(symbol);
         if (a.engine === null || a.pendingBuy || a.pendingSell) continue;
@@ -475,8 +524,9 @@ export class FourBells {
           if (clip2 && seq - a.entryBar < cfg.scaleInMinBars) continue;
           if (clip3 && seq - a.lastScaleInBar < cfg.scaleIn2MinBars) continue;
           if (gainBps < cfg.scaleInMinGainBps) continue;
-          const room = Math.min(clip2 ? cfg.scaleInUsd : cfg.scaleIn2Usd, cashUsd - 50);
+          const room = Math.min(clip2 ? cfg.scaleInUsd : cfg.scaleIn2Usd, cashUsd - reserve);
           if (room < 100) continue;
+          if (!this.impactOk(bar, room)) continue;
           a.pendingBuy = true;
           this.decisionLog.push({ seq, symbol, side: 'buy', reason: clip2 ? 'scale-in' : 'scale-in-2', price: bar.c });
           orders.push({ side: 'buy', symbol, usd: room, engine: 'CORE', reason: clip2 ? 'scale-in' : 'scale-in-2' });
@@ -487,8 +537,9 @@ export class FourBells {
           if (a.cadScaleInDone) continue;
           if (seq - a.entryBar < 5) continue;
           if (gainBps < -10) continue;
-          const room = Math.min(cfg.cadScaleInUsd, cashUsd - 50);
+          const room = Math.min(cfg.cadScaleInUsd, cashUsd - reserve);
           if (room < 40) continue;
+          if (!this.impactOk(bar, room)) continue;
           a.pendingBuy = true;
           this.decisionLog.push({ seq, symbol, side: 'buy', reason: 'cad-scale-in', price: bar.c });
           orders.push({ side: 'buy', symbol, usd: room, engine: 'CAD', reason: 'cad-scale-in' });
@@ -504,6 +555,14 @@ export class FourBells {
       if (a.engine === null || a.pendingSell || a.pendingBuy) continue;
       const bar = bars.get(symbol);
       if (bar === undefined) continue;
+      // Dust: a position worth less than $5 cannot pay its own exit costs
+      // and leaves stale peak/tranche state behind — flatten and reset.
+      if (pos.valueUsd < cfg.dustUsd) {
+        a.pendingSell = true;
+        this.decisionLog.push({ seq, symbol, side: 'sell', reason: 'dust-cleanup', price: bar.c });
+        orders.push({ side: 'sell', symbol, usd: pos.valueUsd, fullSell: true, engine: a.engine, reason: 'dust-cleanup' });
+        continue;
+      }
       const gainBps = ((bar.c / a.entryPrice) - 1) * 10000;
       if (bar.c > a.peakPrice) a.peakPrice = bar.c;
       const heldBars = seq - a.entryBar;
@@ -526,6 +585,13 @@ export class FourBells {
         orders.push({ side: 'sell', symbol, usd: pos.valueUsd, fullSell: true, engine: a.engine, reason });
         continue;
       }
+      // Flat bar: no price change this minute (dead tape — the bars carry
+      // no volume, so an unchanged close is the zero-activity signal).
+      // Delay soft exits a bar rather than selling into a stale print;
+      // hard stops and breaker/regime flattens above still fire.
+      const closes = a.closes;
+      const flatBar = closes.length >= 2 && bar.c === closes[closes.length - 2];
+      if (flatBar) continue;
       if (a.engine === 'CAD') {
         if (gainBps >= cfg.cadTpBps || gainBps <= -cfg.cadSlBps || heldBars >= cfg.cadMaxHold) {
           if (gainBps <= -cfg.cadSlBps) {
@@ -612,12 +678,18 @@ export class FourBells {
         orders.push({ side: 'sell', symbol, usd: pos.valueUsd / 2, engine: 'CORE', tranche: 5, reason: 'tranche-5' });
         continue;
       }
+      if (a.tranche5 && !a.tranche6 && gainBps >= cfg.tranche6Bps && trancheGapOk) {
+        a.pendingSell = true;
+        this.decisionLog.push({ seq, symbol, side: 'sell', reason: 'tranche-6', price: bar.c });
+        orders.push({ side: 'sell', symbol, usd: pos.valueUsd / 2, engine: 'CORE', tranche: 6, reason: 'tranche-6' });
+        continue;
+      }
     }
 
     // --- Entries (only on evaluation bars, after warmup, not in the tail) ---
-    if (seq < cfg.warmupBars) return orders;
+    if (seq < effWarmup) return orders;
     if (this.halted) return orders;
-    if (seq > cfg.windowBars - cfg.tailNoEntryBars) return orders;
+    if (scoredSeq > cfg.windowBars - cfg.tailNoEntryBars) return orders;
     if (seq % cfg.evalEveryBars !== 0) return orders;
     if (positions.size >= cfg.maxPositions) return orders;
 
@@ -666,6 +738,8 @@ export class FourBells {
       const score120 = ret120 !== null && vol120 !== null ? ret120 / Math.max(vol120, 20) : -Infinity;
       const score = Math.max(score60, score120);
       if (score <= 0) continue;
+      // Liquidity: the first core clip must clear the depth/impact gate.
+      if (!this.impactOk(bars.get(symbol), cfg.coreSizeUsd - cfg.scaleInUsd - cfg.scaleIn2Usd)) continue;
       candidates.push({ symbol, score });
     }
     // Rank by risk-adjusted momentum; take the best up to the free slots.
@@ -674,7 +748,7 @@ export class FourBells {
     for (const c of candidates.slice(0, Math.max(0, freeSlots))) {
       // First clip is a third of the core size; scale-ins add the rest
       // once the trend confirms.
-      const room = Math.min(cfg.coreSizeUsd - cfg.scaleInUsd - cfg.scaleIn2Usd, cashUsd - 50);
+      const room = Math.min(cfg.coreSizeUsd - cfg.scaleInUsd - cfg.scaleIn2Usd, cashUsd - reserve);
       if (room < 100) break;
       const a = this.asset(c.symbol);
       a.pendingBuy = true;
@@ -685,28 +759,27 @@ export class FourBells {
     }
 
     // Cadence: small trend trades while behind the filled-order pace.
-    // Catch-up mode (last third of the window, still short of 20 filled
-    // orders): relaxed gates, no regime requirement — the 20-trade bar
-    // decides whether the entry ranks at all, so a few small catch-up
-    // trades are worth their ~$0.42 round-trip cost.
-    const deficit = this.paceDeficit(seq);
-    const catchUp = seq > 960 && this.filledOrders < 20;
-    if ((deficit >= 1 || catchUp) && positions.size + orders.filter((o) => o.side === 'buy').length < cfg.maxPositions) {
+    // Full cadence gates and the regime filter always apply — there is no
+    // relaxed catch-up mode: loosening gates in the last third (thin
+    // overnight tape after the US close) trades into a falling market and
+    // bleeds fees. Behind pace with no gate-passing symbol, the bot waits.
+    // The 0-trade fallback is this same block: with zero fills the pace
+    // deficit is large from the first scored bars, so a gate-passing
+    // symbol in healthy depth is taken early, never chased late.
+    const deficit = this.paceDeficit(scoredSeq);
+    if (deficit >= 1 && positions.size + orders.filter((o) => o.side === 'buy').length < cfg.maxPositions) {
       for (const symbol of bars.keys()) {
         if (positions.has(symbol)) continue;
         const a = this.asset(symbol);
         if (a.pendingBuy || a.pendingSell) continue;
         if (a.banned || seq < a.cooldownUntil) continue;
-        if (!catchUp && !this.regimeOn) continue;
+        if (!this.regimeOn) continue;
         if (!this.trendUp(symbol)) continue;
-        if (catchUp) {
-          if (!this.entryGates(symbol, 30, 0, 0.03)) continue;
-        } else {
-          if (a.cadConfirm < 2) continue;
-          if (!this.entryGates(symbol, cfg.cadRangeMinBps, cfg.cadRetMinBps, cfg.cadEffMin)) continue;
-        }
+        if (a.cadConfirm < 2) continue;
+        if (!this.entryGates(symbol, cfg.cadRangeMinBps, cfg.cadRetMinBps, cfg.cadEffMin)) continue;
+        if (!this.impactOk(bars.get(symbol), cfg.cadSizeUsd)) continue;
         if (positions.size + orders.filter((o) => o.side === 'buy').length >= cfg.maxPositions) break;
-        const room = Math.min(cfg.cadSizeUsd, cashUsd - 50);
+        const room = Math.min(cfg.cadSizeUsd, cashUsd - reserve);
         if (room < 100) break;
         a.pendingBuy = true;
         const bar = bars.get(symbol);
